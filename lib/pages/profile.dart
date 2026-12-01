@@ -117,6 +117,7 @@ class _ProfilePageState extends State<ProfilePage> {
                   Text(b.enabled
                       ? 'Connected: ${b.email ?? ''}\nEvery photo & video (original quality) and all notes/records go to the "Little One – ${Store.i.babyName}" folder automatically.'
                       : 'Connect ${Store.i.babyName}\'s Google account. Every new photo & video is saved to Drive in original quality, plus notes, events, growth and vaccines.'),
+                  if (!b.enabled && b.status.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(b.status, style: const TextStyle(fontWeight: FontWeight.w700))),
                   if (b.enabled) ...[
                     const SizedBox(height: 6),
                     Text('✅ ${b.uploaded} saved · ⏳ ${b.pending} waiting${when == null ? '' : ' · last ${when.day}/${when.month} ${when.hour.toString().padLeft(2, '0')}:${when.minute.toString().padLeft(2, '0')}'}'),
@@ -127,9 +128,9 @@ class _ProfilePageState extends State<ProfilePage> {
                   Wrap(spacing: 8, children: [
                     if (!b.enabled)
                       FilledButton.icon(
-                        icon: const Icon(Icons.add_to_drive),
-                        label: const Text('Connect Google Drive'),
-                        onPressed: () async {
+                        icon: b.busy ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.add_to_drive),
+                        label: Text(b.busy ? 'Connecting…' : 'Connect Google Drive'),
+                        onPressed: b.busy ? null : () async {
                           final err = await b.connect();
                           if (err != null && context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
                         },

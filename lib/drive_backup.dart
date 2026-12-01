@@ -59,27 +59,73 @@ class DriveBackup extends ChangeNotifier {
 
   /// "Connect Google Drive" button.
   Future<String?> connect() async {
+    if (busy) return null;
+    busy = true;
+    status = 'Signing in to Google…';
+    notifyListeners();
     try {
       account = await _gsi.signIn();
-      if (account == null) return 'Sign-in was cancelled';
+      if (account == null) {
+        busy = false;
+        status = '';
+        notifyListeners();
+        return 'Sign-in was cancelled (or Google did not show the account picker). Tap Connect again and choose the account.';
+      }
+      status = 'Asking Google for Drive access…';
+      notifyListeners();
       final ok = await _gsi.requestScopes([drive.DriveApi.driveFileScope]);
-      if (!ok) return 'Please allow Google Drive access';
+      if (!ok) {
+        busy = false;
+        status = '';
+        notifyListeners();
+        return 'Please allow Google Drive access on the Google screen, then tap Connect again.';
+      }
       await _connect();
-      // Restore first: a reinstalled phone is empty, and uploading it would overwrite the backup.
-      final err = await restoreFromDrive();
-      if (err != null) lastError = err;
       await Store.i.setSetting('driveOn', true);
       await Store.i.setSetting('driveIndexed', false); // look at what this Drive already has before uploading
       await Store.i.setSetting('driveEmail', account!.email);
       _sweepTimer ??= Timer.periodic(const Duration(minutes: 20), (_) => sweep());
-      unawaited(sweep(records: true));
+      busy = false;
+      status = 'Connected ✓ – bringing your data from Drive…';
       notifyListeners();
+      unawaited(_firstSync());
       return null;
     } catch (e) {
+      busy = false;
+      status = '';
       lastError = '$e';
       notifyListeners();
-      return 'Could not connect: $e';
+      return _friendly(e);
     }
+  }
+
+  /// First thing after connecting: restore from Drive (a reinstalled phone is empty, and uploading
+  /// that first would overwrite the backup), then back up whatever is new on this phone.
+  Future<void> _firstSync() async {
+    busy = true;
+    notifyListeners();
+    try {
+      final err = await restoreFromDrive();
+      if (err != null) {
+        lastError = err;
+      } else {
+        _pulledAt = DateTime.now();
+      }
+    } catch (e) {
+      lastError = '$e';
+    }
+    busy = false;
+    notifyListeners();
+    await sweep(records: true);
+  }
+
+  static String _friendly(Object e) {
+    final t = '$e';
+    if (t.contains('ApiException: 10') || t.contains('DEVELOPER_ERROR')) return 'Google blocked the sign-in for this app (error 10): this app version\'s fingerprint is not registered in the Google Cloud project. ($t)';
+    if (t.contains('access_denied') || t.contains('403')) return 'This Google account is not allowed yet: add it as a test user in the Google Cloud project. ($t)';
+    if (t.contains('network_error') || t.contains('ApiException: 7') || t.contains('SocketException')) return 'No internet connection. Check the connection and try again.';
+    if (t.contains('12500') || t.contains('sign_in_failed')) return 'Google sign-in failed (12500/sign_in_failed). Update Google Play services and try again. ($t)';
+    return 'Could not connect: $t';
   }
 
   Future<void> disconnect() async {
