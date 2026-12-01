@@ -15,6 +15,7 @@ import 'cries.dart';
 import 'fun.dart';
 import 'our_world.dart';
 import 'profile.dart';
+import 'vault_page.dart';
 import 'voices.dart';
 
 /// Soft baby palette — pastel in light mode, deep and gentle in dark mode.
@@ -449,6 +450,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
           ListTile(leading: Text(w.on ? '🎧' : '🔇', style: const TextStyle(fontSize: 26)), title: const Text('Sleep watch'), subtitle: Text(w.on ? 'Listening 🟢' : 'Off'), onTap: () => go(const WatchPage())),
           ListTile(leading: const Text('📊', style: TextStyle(fontSize: 26)), title: const Text('Cry tracker'), subtitle: Text('${s.countCries()} cries today'), onTap: () => go(const CryHistoryPage())),
           ListTile(leading: const Text('🎙️', style: TextStyle(fontSize: 26)), title: const Text('Baby voices'), subtitle: Text('${s.list('voices').length} saved'), onTap: () => go(const VoicesPage())),
+          ListTile(leading: const Text('🔐', style: TextStyle(fontSize: 26)), title: const Text('Private folder'), subtitle: const Text('Locked with your code'), onTap: () { Navigator.pop(c); openVault(context); }),
         ]),
       ),
     );
