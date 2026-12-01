@@ -2,6 +2,7 @@ import 'package:file_selector/file_selector.dart' show openFile, XTypeGroup;
 import 'package:flutter/material.dart';
 
 import '../drive_backup.dart';
+import '../lan_sync.dart';
 import '../updater.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -147,6 +148,34 @@ class _ProfilePageState extends State<ProfilePage> {
             );
           },
         ),
+        const SizedBox(height: 8),
+        ListenableBuilder(
+          listenable: LanSync.i,
+          builder: (context, _) {
+            final l = LanSync.i;
+            return Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const Text('📲 Sync with the other phone (same Wi‑Fi)', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  const Text('Photos, videos, notes and chat go straight from one phone to the other: no Google account, original quality. Open Little One on the other phone, then tap the button here. Works both ways.'),
+                  if (l.myAddress.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text('This phone: ${l.myAddress}', style: const TextStyle(fontSize: 12))),
+                  if (l.status.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(l.status, style: const TextStyle(fontWeight: FontWeight.w700))),
+                  const SizedBox(height: 8),
+                  Wrap(spacing: 8, children: [
+                    FilledButton.icon(
+                      icon: l.busy ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.sync),
+                      label: const Text('Get from other phone'),
+                      onPressed: l.busy ? null : () => _lanPull(context),
+                    ),
+                    TextButton(onPressed: l.busy ? null : () => _lanPull(context, ask: true), child: const Text('Type address')),
+                  ]),
+                ]),
+              ),
+            );
+          },
+        ),
         const SizedBox(height: 16),
         const Text('Backup', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
         const Text('Save feeds, notes, vaccines and events to Google Drive or WhatsApp, so nothing is lost if the phone changes. Photos stay in the phone gallery.'),
@@ -183,4 +212,27 @@ class _ProfilePageState extends State<ProfilePage> {
       ]),
     );
   }
+}
+
+
+/// Wi-Fi sync: automatic search, or ask for the other phone's address first.
+Future<void> _lanPull(BuildContext context, {bool ask = false}) async {
+  String? manual;
+  if (ask) {
+    final c = TextEditingController();
+    manual = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Other phone\'s address'),
+        content: TextField(controller: c, autofocus: true, keyboardType: TextInputType.url, decoration: const InputDecoration(hintText: 'e.g. 192.168.1.12:47653')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Connect')),
+        ],
+      ),
+    );
+    if (manual == null) return;
+  }
+  final err = await LanSync.i.pull(manual: manual);
+  if (err != null && context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
 }

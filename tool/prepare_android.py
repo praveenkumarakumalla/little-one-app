@@ -89,6 +89,9 @@ block += '    <uses-permission android:name="android.permission.READ_EXTERNAL_ST
 must("<application" in m, "no <application> in manifest")
 m = m.replace("    <application", block + "    <application", 1)
 m = re.sub(r'android:label="[^"]*"', 'android:label="Little One"', m, count=1)
+# phone-to-phone Wi-Fi sync talks plain http inside the home network
+if "usesCleartextTraffic" not in m:
+    m = re.sub(r'<application\b', '<application android:usesCleartextTraffic="true"', m, count=1)
 q = '''        <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>

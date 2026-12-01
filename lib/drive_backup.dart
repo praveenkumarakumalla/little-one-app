@@ -337,39 +337,7 @@ class DriveBackup extends ChangeNotifier {
         recs = Map<String, dynamic>.from(jsonDecode(utf8.decode(bytes)) as Map);
         await Store.i.setSetting('driveRecFile', recId);
       }
-      final bp = recs['baby'];
-      if (bp is Map && bp.isNotEmpty) Store.i.d['profile'] = Map<String, dynamic>.from(bp);
-      final entries = recs.entries.toList()..sort((a, b) => (b.key.startsWith('tomb_') ? 1 : 0).compareTo(a.key.startsWith('tomb_') ? 1 : 0));
-      for (final e in entries) {
-        final k = e.key, src = e.value;
-        if (_phoneOnly.contains(k) || k == 'baby' || k == 'memories' || k == 'savedAt' || src == null) continue;
-        if (src is List) {
-          // lists (notes, feeds, chat, tombstones…): add what this phone doesn't have yet
-          final local = (Store.i.d[k] as List? ?? []).toList();
-          final seen = local.map((x) => jsonEncode(x)).toSet();
-          final tomb = ((Store.i.d['tomb_$k'] as List?) ?? []).map((t) => t.toString()).toSet();
-          for (final x in src) {
-            if (x is Map && tomb.contains(x['id']?.toString())) continue; // deleted on a phone: keep it deleted
-            if (seen.add(jsonEncode(x))) local.add(x);
-          }
-          if (k == 'chat') local.sort((a, b) => ((a as Map)['at'] as num? ?? 0).compareTo((b as Map)['at'] as num? ?? 0));
-          Store.i.d[k] = local;
-        } else if (src is Map) {
-          // maps (settings, mala…): fill in keys this phone doesn't have
-          final local = Map<String, dynamic>.from((Store.i.d[k] as Map?) ?? {});
-          for (final x in src.entries) {
-            local.putIfAbsent(x.key.toString(), () => x.value);
-          }
-          Store.i.d[k] = local;
-        }
-      }
-      if (recs['settings'] is Map) {
-        final st = Map<String, dynamic>.from(Store.i.d['settings'] as Map);
-        for (final x in (recs['settings'] as Map).entries) {
-          st.putIfAbsent(x.key.toString(), () => x.value);
-        }
-        Store.i.d['settings'] = st;
-      }
+      mergeRecords(recs);
       final meta = <String, Map<String, dynamic>>{
         for (final m in (recs['memories'] as List? ?? []))
           if (m is Map) m['id'].toString(): Map<String, dynamic>.from(m),
@@ -455,14 +423,7 @@ class DriveBackup extends ChangeNotifier {
   }
 
   Future<void> _uploadRecords(drive.DriveApi api, String root) async {
-    final recs = <String, dynamic>{
-      'baby': Store.i.profile,
-      for (final k in Store.i.d.keys)
-        if (!_phoneOnly.contains(k) && Store.i.d[k] != null) k: Store.i.d[k],
-      'settings': {for (final e in Store.i.settings.entries) if (!e.key.startsWith('drive')) e.key: e.value},
-      'memories': Store.i.list('memories').map((m) => {for (final k in ['id', 'caption', 'tag', 'date', 'video', 'doc', 'from', 'reacts']) if (m[k] != null) k: m[k]}).toList(),
-      'savedAt': DateTime.now().toIso8601String(),
-    };
+    final recs = buildRecords();
     // never replace a backup with an empty phone (e.g. right after a reinstall)
     if (['memories', 'notes', 'feeds', 'nappies', 'sleeps', 'growth', 'vax', 'cries', 'voices', 'chat'].every((k) => (recs[k] as List?)?.isEmpty ?? true)) return;
     final body = const JsonEncoder.withIndent(' ').convert({...recs, 'savedAt': null});
@@ -490,5 +451,55 @@ class DriveBackup extends ChangeNotifier {
       await Store.i.setSetting('driveRecFile', f.id);
     }
     _lastRecHash = body;
+  }
+}
+
+
+/// Everything worth keeping, as one JSON-able map (used for the Drive backup and for Wi-Fi sync).
+Map<String, dynamic> buildRecords() {
+  return <String, dynamic>{
+    'baby': Store.i.profile,
+    for (final k in Store.i.d.keys)
+      if (!_phoneOnly.contains(k) && Store.i.d[k] != null) k: Store.i.d[k],
+    'settings': {for (final e in Store.i.settings.entries) if (!e.key.startsWith('drive')) e.key: e.value},
+    'memories': Store.i.list('memories').map((m) => {for (final k in ['id', 'caption', 'tag', 'date', 'video', 'doc', 'from', 'reacts']) if (m[k] != null) k: m[k]}).toList(),
+    'savedAt': DateTime.now().toIso8601String(),
+    };
+}
+
+/// Add what this phone is missing from another phone's records. Never removes anything.
+void mergeRecords(Map<String, dynamic> recs) {
+  final bp = recs['baby'];
+  if (bp is Map && bp.isNotEmpty) Store.i.d['profile'] = Map<String, dynamic>.from(bp);
+  final entries = recs.entries.toList()..sort((a, b) => (b.key.startsWith('tomb_') ? 1 : 0).compareTo(a.key.startsWith('tomb_') ? 1 : 0));
+  for (final e in entries) {
+    final k = e.key, src = e.value;
+    if (_phoneOnly.contains(k) || k == 'baby' || k == 'memories' || k == 'savedAt' || src == null) continue;
+    if (src is List) {
+      // lists (notes, feeds, chat, tombstones…): add what this phone doesn't have yet
+      final local = (Store.i.d[k] as List? ?? []).toList();
+      final seen = local.map((x) => jsonEncode(x)).toSet();
+      final tomb = ((Store.i.d['tomb_$k'] as List?) ?? []).map((t) => t.toString()).toSet();
+      for (final x in src) {
+        if (x is Map && tomb.contains(x['id']?.toString())) continue; // deleted on a phone: keep it deleted
+        if (seen.add(jsonEncode(x))) local.add(x);
+      }
+      if (k == 'chat') local.sort((a, b) => ((a as Map)['at'] as num? ?? 0).compareTo((b as Map)['at'] as num? ?? 0));
+      Store.i.d[k] = local;
+    } else if (src is Map) {
+      // maps (settings, mala…): fill in keys this phone doesn't have
+      final local = Map<String, dynamic>.from((Store.i.d[k] as Map?) ?? {});
+      for (final x in src.entries) {
+        local.putIfAbsent(x.key.toString(), () => x.value);
+      }
+      Store.i.d[k] = local;
+    }
+  }
+  if (recs['settings'] is Map) {
+    final st = Map<String, dynamic>.from(Store.i.d['settings'] as Map);
+    for (final x in (recs['settings'] as Map).entries) {
+      st.putIfAbsent(x.key.toString(), () => x.value);
+    }
+    Store.i.d['settings'] = st;
   }
 }
