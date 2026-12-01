@@ -159,6 +159,76 @@ class DriveBackup extends ChangeNotifier {
   }
 
   /// Upload everything not in Drive yet (memories first, then the records file if it changed).
+  /// Is a file with this checksum already in Drive (uploaded by this phone or the other one)?
+  Future<bool> _inDrive(String sum) async {
+    try {
+      final r = await _api!.files.list(q: "appProperties has { key='sha' and value='$sum' } and trashed=false", $fields: 'files(id)', pageSize: 1, spaces: 'drive');
+      return r.files?.isNotEmpty == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Older uploads have no checksum in Drive. For every one whose file is on this phone, add it.
+  Future<void> _backfillShas() async {
+    final api = _api;
+    if (api == null) return;
+    final local = {for (final m in Store.i.list('memories')) if (m['path'] != null) m['id'].toString(): File(m['path'].toString())};
+    String? page;
+    do {
+      final r = await api.files.list(q: "trashed=false and mimeType!='application/vnd.google-apps.folder'", $fields: 'nextPageToken, files(id, appProperties)', pageSize: 1000, pageToken: page, spaces: 'drive');
+      for (final f in r.files ?? <drive.File>[]) {
+        final id = f.appProperties?['memId'];
+        if (id == null || f.appProperties?['sha'] != null) continue;
+        final file = local[id];
+        if (file == null || !file.existsSync()) continue;
+        final sum = await _shaOf(id, file);
+        if (sum.startsWith('big-')) continue;
+        await api.files.update(drive.File()..appProperties = {'memId': id, 'sha': sum}, f.id!);
+        _rememberSums({sum});
+      }
+      page = r.nextPageToken;
+    } while (page != null);
+  }
+
+  /// Keep one copy of every identical photo/video in Drive; the extra copies go to the Drive trash.
+  Future<String> trashDuplicates() async {
+    if (_api == null || busy) return 'Connect Drive first (or wait for the current sync to finish)';
+    busy = true;
+    status = 'Looking for duplicates…';
+    notifyListeners();
+    try {
+      await _backfillShas();
+      final by = <String, List<drive.File>>{};
+      String? page;
+      do {
+        final r = await _api!.files.list(q: "trashed=false and mimeType!='application/vnd.google-apps.folder'", $fields: 'nextPageToken, files(id, createdTime, appProperties)', pageSize: 1000, pageToken: page, spaces: 'drive');
+        for (final f in r.files ?? <drive.File>[]) {
+          final sh = f.appProperties?['sha'];
+          if (sh != null) by.putIfAbsent(sh, () => []).add(f);
+        }
+        page = r.nextPageToken;
+      } while (page != null);
+      var n = 0;
+      for (final g in by.values) {
+        if (g.length < 2) continue;
+        g.sort((a, b) => (a.createdTime ?? DateTime(2100)).compareTo(b.createdTime ?? DateTime(2100)));
+        for (final f in g.skip(1)) {
+          await _api!.files.update(drive.File()..trashed = true, f.id!);
+          n++;
+        }
+      }
+      status = n == 0 ? 'No duplicates ✓' : 'Moved $n duplicates to the Drive trash ✓';
+      return n == 0 ? 'No duplicate photos or videos found' : 'Moved $n duplicate copies to the Drive trash. Empty the trash in Google Drive to free the space.';
+    } catch (e) {
+      status = '';
+      return 'Could not finish: $e';
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
   /// Sync now: pull what the other phone added, then push ours.
   Future<void> syncNow() {
     _pulledAt = DateTime(2000);
@@ -202,6 +272,9 @@ class DriveBackup extends ChangeNotifier {
         final e = await restoreFromDrive();
         if (e == null) {
           _pulledAt = DateTime.now();
+          try {
+            await _backfillShas(); // tag older Drive files with their checksum so copies are recognised
+          } catch (_) {}
         } else {
           lastError = e;
         }
@@ -213,6 +286,7 @@ class DriveBackup extends ChangeNotifier {
         if (!f.existsSync()) continue;
         if (DateTime.now().difference(_connectedAt).inMinutes > 40) await _connect(fresh: true);
         final sum = await _shaOf(m['id'].toString(), f);
+        if (!_knownSums().contains(sum) && !sum.startsWith('big-') && await _inDrive(sum)) _rememberSums({sum});
         if (_knownSums().contains(sum)) {
           // same photo/video is already in Drive (even under another memory): don't upload it again
           final done = _done..add(m['id'].toString());
@@ -307,6 +381,7 @@ class DriveBackup extends ChangeNotifier {
 
   /// SHA-256 of a photo/video, computed once per memory and cached.
   Future<String> _shaOf(String id, File f) async {
+    if (f.lengthSync() > 300 * 1024 * 1024) return 'big-$id'; // too big to hash in memory: only de-duplicated by memory id
     final cache = Map<String, dynamic>.from((Store.i.d['driveHash'] as Map?) ?? {});
     final c = cache[id];
     if (c is String) return c;

@@ -140,6 +140,7 @@ class _ProfilePageState extends State<ProfilePage> {
                         label: const Text('Sync now'),
                         onPressed: b.busy ? null : b.syncNow,
                       ),
+                      TextButton(onPressed: b.busy ? null : () => _dedupe(context, b), child: const Text('Remove duplicates')),
                       TextButton(onPressed: b.disconnect, child: const Text('Disconnect')),
                     ],
                   ]),
@@ -235,4 +236,23 @@ Future<void> _lanPull(BuildContext context, {bool ask = false}) async {
   }
   final err = await LanSync.i.pull(manual: manual);
   if (err != null && context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+}
+
+
+/// Drive: move identical copies of the same photo/video to the Drive trash (asks first).
+Future<void> _dedupe(BuildContext context, DriveBackup b) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Remove duplicate photos?'),
+      content: const Text('If the same photo or video is in Drive more than once, one copy is kept and the extra copies are moved to the Google Drive trash (you can still restore them from there for 30 days).'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove duplicates')),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  final msg = await b.trashDuplicates();
+  if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
 }
