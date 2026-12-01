@@ -9,6 +9,8 @@ import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:path_provider/path_provider.dart';
 
+import 'vault.dart';
+
 import 'store.dart';
 
 /// Automatic backup to the baby's own Google Drive (original quality).
@@ -19,7 +21,9 @@ import 'store.dart';
 const _phoneOnly = {'chatCfg', 'memOut', 'memories', 'songFiles', 'driveDone', 'driveRecFile', 'driveIndexed', 'driveOn', 'driveEmail', 'driveLast', 'nameFix1', 'settings', 'driveHash', 'driveSum'};
 
 class DriveBackup extends ChangeNotifier {
-  DriveBackup._();
+  DriveBackup._() {
+    Vault.onChanged = _vaultSoon; // private folder changed: sync it to Drive shortly
+  }
   static final DriveBackup i = DriveBackup._();
 
   final _gsi = GoogleSignIn(scopes: [drive.DriveApi.driveFileScope]);
@@ -114,6 +118,9 @@ class DriveBackup extends ChangeNotifier {
     } catch (e) {
       lastError = '$e';
     }
+    try {
+      await syncVault();
+    } catch (_) {}
     busy = false;
     notifyListeners();
     await sweep(records: true);
@@ -275,6 +282,156 @@ class DriveBackup extends ChangeNotifier {
     }
   }
 
+  // ---------- private folder (always encrypted before it reaches Drive) ----------
+
+  bool _vaultBusy = false;
+  Timer? _vaultTimer;
+  String vaultNote = '';
+
+  void _vaultSoon() {
+    if (!enabled) return;
+    _vaultTimer?.cancel();
+    _vaultTimer = Timer(const Duration(seconds: 15), () => unawaited(vaultSyncNow()));
+  }
+
+  Future<void> vaultSyncNow() async {
+    if (!enabled || _vaultBusy) return;
+    try {
+      if (_api == null) {
+        account ??= await _gsi.signInSilently();
+        await _connect();
+      }
+      await syncVault();
+    } catch (_) {}
+  }
+
+  /// Before creating a new private folder: is there already one in Drive (from another phone)?
+  Future<bool> adoptVaultFromDrive() async {
+    if (!enabled) return false;
+    await vaultSyncNow();
+    return Vault.i.exists;
+  }
+
+  Future<List<int>> _bytesOf(drive.DriveApi api, String id) async {
+    final media = await api.files.get(id, downloadOptions: drive.DownloadOptions.fullMedia) as drive.Media;
+    final bytes = <int>[];
+    await for (final c in media.stream) {
+      bytes.addAll(c);
+    }
+    return bytes;
+  }
+
+  Future<String> _put(drive.DriveApi api, String folder, String name, List<int> bytes, String? id, {bool resumable = false}) async {
+    final media = drive.Media(Stream.value(bytes), bytes.length, contentType: 'application/octet-stream');
+    if (id != null) {
+      await api.files.update(drive.File(), id, uploadMedia: media);
+      return id;
+    }
+    final f = await api.files.create(drive.File()
+      ..name = name
+      ..parents = [folder], uploadMedia: media, uploadOptions: resumable ? drive.ResumableUploadOptions() : drive.UploadOptions.defaultOptions);
+    return f.id!;
+  }
+
+  /// Keeps the encrypted private folder identical on every phone that uses this Drive.
+  /// Drive only ever sees the locked file; the code stays on the phones.
+  Future<void> syncVault() async {
+    final api = _api;
+    if (api == null || _vaultBusy) return;
+    _vaultBusy = true;
+    try {
+      final v = Vault.i;
+      await v.load();
+      final (root, _, _, _) = await _folders();
+      final folder = await _folder('Vault', root, 'driveVault');
+      final remoteFiles = <String, String>{}; // name -> Drive id
+      String? page;
+      do {
+        final r = await api.files.list(q: "'$folder' in parents and trashed=false", $fields: 'nextPageToken, files(id, name)', pageSize: 1000, pageToken: page, spaces: 'drive');
+        for (final f in r.files ?? <drive.File>[]) {
+          if (f.id != null && f.name != null) remoteFiles[f.name!] = f.id!;
+        }
+        page = r.nextPageToken;
+      } while (page != null);
+      final remoteId = remoteFiles['vault.json'];
+      final remoteStr = remoteId == null ? null : utf8.decode(await _bytesOf(api, remoteId));
+      final remote = remoteStr == null ? null : jsonDecode(remoteStr) as Map<String, dynamic>;
+      final localStr = await v.readLocalString();
+
+      Future<void> push() async {
+        final str = (await v.readLocalString())!;
+        final r = v.rev;
+        remoteFiles['vault.json'] = await _put(api, folder, 'vault.json', utf8.encode(str), remoteFiles['vault.json']);
+        await v.markSynced(r);
+      }
+
+      Future<void> files() async {
+        final have = (await v.localFileIds()).toSet();
+        for (final id in have) {
+          final n = 'f_$id.enc';
+          if (!remoteFiles.containsKey(n)) remoteFiles[n] = await _put(api, folder, n, await v.readRaw(id), null, resumable: true);
+        }
+        for (final e in remoteFiles.entries.toList()) {
+          if (!e.key.startsWith('f_') || !e.key.endsWith('.enc')) continue;
+          final id = e.key.substring(2, e.key.length - 4);
+          if (v.delFiles.contains(id)) {
+            try {
+              await api.files.delete(e.value);
+            } catch (_) {}
+            remoteFiles.remove(e.key);
+          } else if (!have.contains(id)) {
+            await v.writeRaw(id, await _bytesOf(api, e.value));
+          }
+        }
+        if (v.delFiles.isNotEmpty) await v.clearDeleted();
+      }
+
+      if (localStr == null && remote == null) return;
+      if (localStr == null) {
+        await v.adoptBlob(remoteStr!); // new phone / reinstall: the private folder comes back (needs the code)
+        await files();
+        return;
+      }
+      if (v.vid.isEmpty) {
+        if (!v.unlocked) return; // an older folder gets its identity the next time it is opened
+        await v.save();
+      }
+      if (remote == null) {
+        await push();
+        await files();
+        return;
+      }
+      if (remote['vid'] != v.vid) {
+        vaultNote = 'Drive already holds a different private folder – nothing was changed';
+        return;
+      }
+      final rr = (remote['rev'] as num?)?.toInt() ?? 0;
+      if (rr > v.rev) {
+        if (!v.dirty) {
+          await v.adoptBlob(remoteStr!);
+        } else if (v.unlocked) {
+          final rd = await v.decryptBlobData(remoteStr!);
+          if (rd == null) {
+            await files();
+            return;
+          }
+          v.mergeData(rd); // both phones changed it: keep both
+          v.bumpTo(rr);
+          await v.save();
+          await push();
+        } else {
+          await files();
+          return; // both changed: merged as soon as it is unlocked
+        }
+      } else if (v.dirty || v.rev > rr) {
+        await push();
+      }
+      await files();
+    } finally {
+      _vaultBusy = false;
+    }
+  }
+
   /// Sync now: pull what the other phone added, then push ours.
   Future<void> syncNow() {
     _pulledAt = DateTime(2000);
@@ -320,6 +477,9 @@ class DriveBackup extends ChangeNotifier {
           _pulledAt = DateTime.now();
           try {
             await _backfillShas(); // tag older Drive files with their checksum so copies are recognised
+          } catch (_) {}
+          try {
+            await syncVault();
           } catch (_) {}
         } else {
           lastError = e;

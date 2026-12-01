@@ -5,7 +5,9 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:share_plus/share_plus.dart';
 
+import '../drive_backup.dart';
 import '../vault.dart';
 
 void openVault(BuildContext context) => Navigator.push(
@@ -25,6 +27,67 @@ Future<void> _copy(BuildContext context, String v) async {
     final c = await Clipboard.getData('text/plain');
     if (c?.text == v) await Clipboard.setData(const ClipboardData(text: ''));
   });
+}
+
+String _itemText(Map<String, dynamic> it, {required bool secrets}) {
+  final b = StringBuffer('🔐 ${it['title']}\n');
+  for (final x in (it['fields'] as List? ?? [])) {
+    final m = x as Map;
+    if (m['v'].toString().trim().isEmpty) continue;
+    if (m['s'] == true && !secrets) continue; // passwords / PINs only when asked
+    b.writeln('${m['l']}: ${m['v']}');
+  }
+  final n = (it['note'] ?? '').toString().trim();
+  if (n.isNotEmpty) b.writeln('Notes: $n');
+  return b.toString().trimRight();
+}
+
+/// Share one item or a whole folder (mail, WhatsApp…). Passwords and files only if switched on.
+Future<void> _shareItems(BuildContext context, String title, List<Map<String, dynamic>> items) async {
+  if (items.isEmpty) return _snack(context, 'Nothing to share here yet');
+  var secrets = false, withFiles = false;
+  final hasFiles = items.any((i) => (i['files'] as List? ?? []).isNotEmpty);
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, set) => AlertDialog(
+        title: const Text('Share'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(items.length == 1 ? items.first['title'].toString() : '$title · ${items.length} items', style: const TextStyle(fontWeight: FontWeight.w800)),
+          const SizedBox(height: 8),
+          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Include passwords & PINs'), value: secrets, onChanged: (v) => set(() => secrets = v)),
+          if (hasFiles) SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Include attached files'), value: withFiles, onChanged: (v) => set(() => withFiles = v)),
+          const SizedBox(height: 4),
+          Text('Shared messages are not encrypted: anyone who gets them can read them. Share only with people you trust.', style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.error)),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Share')),
+        ],
+      ),
+    ),
+  );
+  if (ok != true) return;
+  final text = items.map((i) => _itemText(i, secrets: secrets)).join('\n\n');
+  Vault.i.markExternal(); // leaving for the mail / WhatsApp app must not lock the folder
+  try {
+    final xs = <XFile>[];
+    if (withFiles) {
+      for (final it in items) {
+        for (final f in (it['files'] as List? ?? [])) {
+          final m = f as Map;
+          xs.add(XFile((await Vault.i.tempFile(m['id'].toString(), m['name'].toString())).path));
+        }
+      }
+    }
+    if (xs.isEmpty) {
+      await Share.share(text, subject: title);
+    } else {
+      await Share.shareXFiles(xs, text: text, subject: title);
+    }
+  } catch (e) {
+    if (context.mounted) _snack(context, 'Could not share: $e');
+  }
 }
 
 class VaultPage extends StatefulWidget {
@@ -121,6 +184,17 @@ class _GateState extends State<_Gate> {
         busy = true;
         err = null;
       });
+      if (await DriveBackup.i.adoptVaultFromDrive()) {
+        if (mounted) {
+          setState(() {
+            busy = false;
+            code.clear();
+            again.clear();
+            err = 'Your private folder was found in Google Drive. Enter its code to open it.';
+          });
+        }
+        return;
+      }
       await Vault.i.setup(c);
     } else {
       setState(() {
@@ -445,7 +519,11 @@ class _HomeState extends State<_Home> {
             ],
           ),
         const SizedBox(height: 18),
-        Text('Locks by itself after 3 idle minutes or when you leave the app. Long-press a folder to rename or delete it.', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+        Text(
+          '${DriveBackup.i.enabled ? '☁️ Kept in sync on your other phones through Google Drive (always encrypted).' : 'Connect Google Drive in Profile to keep this folder safe and in sync on your other phones.'}\nLocks by itself after 3 idle minutes or when you leave the app. Long-press a folder to rename or delete it.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+        ),
       ]),
     );
   }
@@ -468,7 +546,7 @@ class _FolderPageState extends State<FolderPage> {
     final items = Vault.i.itemsOf(f);
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: Text('${f['emoji']}  ${f['name']}')),
+      appBar: AppBar(title: Text('${f['emoji']}  ${f['name']}'), actions: [IconButton(tooltip: 'Share this whole folder', icon: const Icon(Icons.share_outlined), onPressed: () => _shareItems(context, f['name'].toString(), items))]),
       floatingActionButton: FloatingActionButton.extended(
         icon: const Icon(Icons.add),
         label: const Text('Add'),
@@ -613,6 +691,7 @@ class _ItemPageState extends State<ItemPage> {
     for (final f in (item!['files'] as List? ?? [])) {
       await Vault.i.deleteFile((f as Map)['id'].toString());
     }
+    Vault.i.markGone(item!['id'].toString());
     (folder['items'] as List).remove(item);
     await Vault.i.save();
     if (mounted) Navigator.pop(context);
@@ -681,6 +760,7 @@ class _ItemPageState extends State<ItemPage> {
           title: Text(editing ? (item == null ? 'New item' : 'Edit') : title.text),
           actions: [
             if (editing) TextButton(onPressed: busy ? null : _save, child: const Text('Save')),
+            if (!editing) IconButton(tooltip: 'Share', icon: const Icon(Icons.share_outlined), onPressed: () => _shareItems(context, title.text, [item!])),
             if (!editing) IconButton(icon: const Icon(Icons.edit_outlined), onPressed: () => setState(() => editing = true)),
             if (!editing) IconButton(icon: const Icon(Icons.delete_outline), onPressed: _delete),
           ],

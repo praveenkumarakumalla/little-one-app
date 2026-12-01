@@ -25,6 +25,11 @@ class Vault extends ChangeNotifier {
   List<int>? _master;
   Map<String, dynamic> _hdr = {};
   int fails = 0;
+  int rev = 0, syncedRev = 0; // revision of this copy, and the revision last matched with Drive
+  String vid = ''; // identity of this vault (same on every phone it is synced to)
+  bool dirty = false; // changed here since the last Drive sync
+  List<String> delFiles = []; // attached files deleted here, to remove from Drive too
+  static void Function()? onChanged; // tells the Drive sync that something changed
   DateTime? _until, _extUntil;
   Timer? _idle;
 
@@ -56,6 +61,14 @@ class Vault extends ChangeNotifier {
       fails = (m['fails'] as num?)?.toInt() ?? 0;
       final u = (m['until'] as num?)?.toInt();
       _until = u == null ? null : DateTime.fromMillisecondsSinceEpoch(u);
+      syncedRev = (m['syncedRev'] as num?)?.toInt() ?? 0;
+      dirty = m['dirty'] == true;
+      delFiles = ((m['delFiles'] as List?) ?? []).map((e) => e.toString()).toList();
+    } catch (_) {}
+    try {
+      final j = jsonDecode(await (await _file()).readAsString()) as Map<String, dynamic>;
+      rev = (j['rev'] as num?)?.toInt() ?? 0;
+      vid = (j['vid'] ?? '').toString();
     } catch (_) {}
     loaded = true;
     notifyListeners();
@@ -63,7 +76,7 @@ class Vault extends ChangeNotifier {
 
   Future<void> _saveMeta() async {
     try {
-      await (await _metaFile()).writeAsString(jsonEncode({'fails': fails, 'until': _until?.millisecondsSinceEpoch}));
+      await (await _metaFile()).writeAsString(jsonEncode({'fails': fails, 'until': _until?.millisecondsSinceEpoch, 'syncedRev': syncedRev, 'dirty': dirty, 'delFiles': delFiles}));
     } catch (_) {}
   }
 
@@ -75,8 +88,11 @@ class Vault extends ChangeNotifier {
     final master = List<int>.generate(32, (_) => r.nextInt(256));
     final kek = await _kdf(code, salt, _iter);
     _hdr = {'v': 1, 'salt': base64Encode(salt), 'iter': _iter, 'wrap': await _seal(kek, master)};
+    vid = newId();
+    rev = 0;
+    syncedRev = 0;
     _master = master;
-    data = {'folders': _defaults()};
+    data = {'folders': _defaults(), 'gone': <dynamic>[]};
     exists = true;
     unlocked = true;
     await save();
@@ -101,6 +117,7 @@ class Vault extends ChangeNotifier {
       await _saveMeta();
       touch();
       notifyListeners();
+      onChanged?.call();
       return true;
     } catch (_) {
       fails++;
@@ -147,12 +164,115 @@ class Vault extends ChangeNotifier {
   }
 
   Future<void> save() async {
+    if (vid.isEmpty) vid = newId();
+    rev = max(rev, syncedRev) + 1;
+    _hdr['vid'] = vid;
+    _hdr['rev'] = rev;
+    dirty = true;
     final sealed = await _seal(_master!, utf8.encode(jsonEncode(data)));
     final f = await _file();
     final tmp = File('${f.path}.tmp');
     await tmp.writeAsString(jsonEncode({..._hdr, 'data': sealed}), flush: true);
     await tmp.rename(f.path);
+    await _saveMeta();
+    onChanged?.call();
   }
+
+  // ---------- Drive sync support ----------
+
+  Future<String?> readLocalString() async {
+    final f = await _file();
+    return f.existsSync() ? f.readAsString() : null;
+  }
+
+  /// Another phone's newer copy replaces this one (same vault, same master key).
+  Future<void> adoptBlob(String json) async {
+    final j = jsonDecode(json) as Map<String, dynamic>;
+    await (await _file()).writeAsString(json, flush: true);
+    rev = (j['rev'] as num?)?.toInt() ?? 0;
+    vid = (j['vid'] ?? '').toString();
+    syncedRev = rev;
+    dirty = false;
+    exists = true;
+    _hdr = {'v': j['v'], 'salt': j['salt'], 'iter': j['iter'], 'wrap': j['wrap'], 'vid': vid, 'rev': rev};
+    if (unlocked && _master != null) {
+      try {
+        data = jsonDecode(utf8.decode(await _open(_master!, Map<String, dynamic>.from(j['data'] as Map)))) as Map<String, dynamic>;
+      } catch (_) {
+        lock(); // the other phone changed the code: unlock again with the new one
+      }
+    }
+    await _saveMeta();
+    notifyListeners();
+  }
+
+  /// The contents of another copy, read with this phone's (already unlocked) key.
+  Future<Map<String, dynamic>?> decryptBlobData(String json) async {
+    if (_master == null) return null;
+    try {
+      final j = jsonDecode(json) as Map<String, dynamic>;
+      return jsonDecode(utf8.decode(await _open(_master!, Map<String, dynamic>.from(j['data'] as Map)))) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Both phones changed things: keep everything from both (newer edit wins, deletions stay deleted).
+  void mergeData(Map<String, dynamic> r) {
+    final gone = {...goneIds, ...((r['gone'] as List?) ?? []).map((e) => e.toString())};
+    data['gone'] = gone.toList();
+    for (final rf in (r['folders'] as List? ?? []).cast<Map<String, dynamic>>()) {
+      final id = rf['id'].toString();
+      if (gone.contains(id)) continue;
+      final f = folder(id);
+      if (f == null) {
+        (data['folders'] as List).add(rf);
+        continue;
+      }
+      final mine = f['items'] as List;
+      for (final ri in (rf['items'] as List? ?? []).cast<Map<String, dynamic>>()) {
+        final iid = ri['id'].toString();
+        if (gone.contains(iid)) continue;
+        final at = mine.indexWhere((x) => (x as Map)['id'] == iid);
+        if (at < 0) {
+          mine.add(ri);
+        } else if ((ri['at'] ?? '').toString().compareTo(((mine[at] as Map)['at'] ?? '').toString()) > 0) {
+          mine[at] = ri;
+        }
+      }
+    }
+    (data['folders'] as List).removeWhere((x) => gone.contains((x as Map)['id']));
+    for (final f in folders) {
+      (f['items'] as List).removeWhere((x) => gone.contains((x as Map)['id']));
+    }
+  }
+
+  void bumpTo(int r) => rev = max(rev, r);
+
+  Future<void> markSynced(int r) async {
+    syncedRev = r;
+    if (rev <= r) dirty = false;
+    await _saveMeta();
+  }
+
+  Future<void> clearDeleted() async {
+    delFiles = [];
+    await _saveMeta();
+  }
+
+  Set<String> get goneIds => ((data['gone'] as List?) ?? []).map((e) => e.toString()).toSet();
+  void markGone(String id) => data['gone'] = (goneIds..add(id)).toList();
+
+  Future<List<String>> localFileIds() async {
+    final d = await _dir();
+    return [
+      for (final e in d.listSync())
+        if (e is File && e.path.split('/').last.startsWith('f_') && e.path.endsWith('.enc')) e.path.split('/').last.substring(2).replaceAll('.enc', ''),
+    ];
+  }
+
+  Future<Uint8List> readRaw(String id) async => File('${(await _dir()).path}/f_$id.enc').readAsBytes();
+  Future<void> writeRaw(String id, List<int> bytes) async => File('${(await _dir()).path}/f_$id.enc').writeAsBytes(bytes, flush: true);
 
   // ---------- folders / items ----------
 
@@ -169,7 +289,9 @@ class Vault extends ChangeNotifier {
   Future<void> removeFolder(String id) async {
     final f = folder(id);
     if (f == null) return;
+    markGone(id);
     for (final it in itemsOf(f)) {
+      markGone(it['id'].toString());
       for (final file in (it['files'] as List? ?? [])) {
         await deleteFile((file as Map)['id'].toString());
       }
@@ -224,13 +346,15 @@ class Vault extends ChangeNotifier {
     try {
       final f = File('${(await _dir()).path}/f_$id.enc');
       if (f.existsSync()) f.deleteSync();
+      if (!delFiles.contains(id)) delFiles.add(id);
+      await _saveMeta();
     } catch (_) {}
   }
 
   /// decrypted copy for another app to open; removed again when the vault locks
   Future<File> tempFile(String id, String name) async {
     final bytes = await readFile(id);
-    final d = Directory('${(await getTemporaryDirectory()).path}/vault_tmp');
+    final d = Directory('${(await getTemporaryDirectory()).path}/vault_tmp/$id');
     if (!d.existsSync()) d.createSync(recursive: true);
     final f = File('${d.path}/${name.replaceAll(RegExp(r'[^\w.\- ]'), '_')}');
     await f.writeAsBytes(bytes, flush: true);
