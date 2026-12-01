@@ -334,6 +334,7 @@ class Chat extends ChangeNotifier with WidgetsBindingObserver {
     final m = Store.i.list('memories').where((x) => x['id'] == id).firstOrNull;
     if (m == null) return;
     Store.i.d['memories'] = Store.i.list('memories').where((x) => x['id'] != id).toList();
+    Store.i.d['memGone'] = {...((Store.i.d['memGone'] as List?) ?? []), id}.toList();
     await Store.i.save();
     try {
       if (m['path'] != null) File(m['path'].toString()).deleteSync();

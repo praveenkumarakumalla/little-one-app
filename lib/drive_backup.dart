@@ -29,6 +29,7 @@ class DriveBackup extends ChangeNotifier {
   String status = '';
   String? lastError;
   Timer? _recTimer, _sweepTimer;
+  DateTime _pulledAt = DateTime(2000);
   String _lastRecHash = '';
 
   bool get enabled => Store.i.settings['driveOn'] == true;
@@ -158,6 +159,12 @@ class DriveBackup extends ChangeNotifier {
   }
 
   /// Upload everything not in Drive yet (memories first, then the records file if it changed).
+  /// Sync now: pull what the other phone added, then push ours.
+  Future<void> syncNow() {
+    _pulledAt = DateTime(2000);
+    return sweep(records: true);
+  }
+
   Future<void> sweep({bool records = false}) async {
     if (!enabled || busy) return;
     busy = true;
@@ -190,6 +197,15 @@ class DriveBackup extends ChangeNotifier {
       if (_api == null || DateTime.now().difference(_connectedAt).inMinutes > 40) await _connect(fresh: _api != null);
       final (root, photos, videos, docs) = await _folders();
       if (Store.i.settings['driveIndexed'] != true) await _indexDrive([photos, videos, docs]);
+      // two-way sync: bring in whatever the other phone added to this Drive (new photos, videos, notes, chat)
+      if (DateTime.now().difference(_pulledAt).inMinutes >= 8) {
+        final e = await restoreFromDrive();
+        if (e == null) {
+          _pulledAt = DateTime.now();
+        } else {
+          lastError = e;
+        }
+      }
       final todo = Store.i.list('memories').where((m) => m['path'] != null && !_done.contains(m['id'].toString())).toList();
       var n = 0;
       for (final m in todo) {
@@ -323,14 +339,17 @@ class DriveBackup extends ChangeNotifier {
       }
       final bp = recs['baby'];
       if (bp is Map && bp.isNotEmpty) Store.i.d['profile'] = Map<String, dynamic>.from(bp);
-      for (final e in recs.entries) {
+      final entries = recs.entries.toList()..sort((a, b) => (b.key.startsWith('tomb_') ? 1 : 0).compareTo(a.key.startsWith('tomb_') ? 1 : 0));
+      for (final e in entries) {
         final k = e.key, src = e.value;
         if (_phoneOnly.contains(k) || k == 'baby' || k == 'memories' || k == 'savedAt' || src == null) continue;
         if (src is List) {
           // lists (notes, feeds, chat, tombstones…): add what this phone doesn't have yet
           final local = (Store.i.d[k] as List? ?? []).toList();
           final seen = local.map((x) => jsonEncode(x)).toSet();
+          final tomb = ((Store.i.d['tomb_$k'] as List?) ?? []).map((t) => t.toString()).toSet();
           for (final x in src) {
+            if (x is Map && tomb.contains(x['id']?.toString())) continue; // deleted on a phone: keep it deleted
             if (seen.add(jsonEncode(x))) local.add(x);
           }
           if (k == 'chat') local.sort((a, b) => ((a as Map)['at'] as num? ?? 0).compareTo((b as Map)['at'] as num? ?? 0));
@@ -366,14 +385,16 @@ class DriveBackup extends ChangeNotifier {
         page = r.nextPageToken;
       } while (page != null);
 
-      final have = Store.i.list('memories').map((m) => m['id'].toString()).toSet();
+      // placeholders that never downloaded (no file yet) count as missing, so Drive fills them in
+      final have = Store.i.list('memories').where((m) => m['path'] != null).map((m) => m['id'].toString()).toSet();
+      final gone = ((Store.i.d['memGone'] as List?) ?? []).map((e) => e.toString()).toSet();
       final todo = <(drive.File, String)>[];
       page = null;
       do {
         final r = await api.files.list(q: "trashed=false and mimeType!='application/vnd.google-apps.folder'", $fields: 'nextPageToken, files(id, name, createdTime, parents, appProperties)', pageSize: 1000, pageToken: page, spaces: 'drive');
         for (final f in r.files ?? <drive.File>[]) {
           final id = f.appProperties?['memId'];
-          if (id != null && !have.contains(id)) todo.add((f, id));
+          if (id != null && !have.contains(id) && !gone.contains(id)) todo.add((f, id));
         }
         page = r.nextPageToken;
       } while (page != null);
@@ -398,7 +419,7 @@ class DriveBackup extends ChangeNotifier {
           continue;
         }
         final date = (m['date'] ?? f.createdTime?.toIso8601String() ?? '').toString();
-        list.add({
+        final item = <String, dynamic>{
           'id': id,
           'path': file.path,
           'fname': name,
@@ -410,7 +431,13 @@ class DriveBackup extends ChangeNotifier {
           if (m['from'] != null) 'from': m['from'],
           if (m['reacts'] != null) 'reacts': m['reacts'],
           'remote': true,
-        });
+        };
+        final at = list.indexWhere((x) => x['id'].toString() == id);
+        if (at >= 0) {
+          list[at] = {...list[at], ...item, 'url': null, 'urls': null};
+        } else {
+          list.add(item);
+        }
         restoredIds.add(id);
       }
       Store.i.d['memories'] = list;

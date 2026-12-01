@@ -136,8 +136,8 @@ class _ProfilePageState extends State<ProfilePage> {
                     else ...[
                       FilledButton.icon(
                         icon: b.busy ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.cloud_upload),
-                        label: const Text('Back up now'),
-                        onPressed: b.busy ? null : () => b.sweep(records: true),
+                        label: const Text('Sync now'),
+                        onPressed: b.busy ? null : b.syncNow,
                       ),
                       TextButton(onPressed: b.disconnect, child: const Text('Disconnect')),
                     ],

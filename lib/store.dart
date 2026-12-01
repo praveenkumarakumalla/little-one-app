@@ -132,6 +132,7 @@ class Store extends ChangeNotifier {
 
   Future<void> removeItem(String k, String id) async {
     d[k] = (d[k] as List).where((e) => (e as Map)['id'] != id).toList();
+    if (k == 'memories') d['memGone'] = {...((d['memGone'] as List?) ?? []), id}.toList(); // Drive sync must not bring it back
     await save();
     onRemove?.call(k, id);
   }
