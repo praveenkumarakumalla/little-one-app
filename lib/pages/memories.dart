@@ -1,81 +1,26 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart' show openFiles, XTypeGroup;
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 
 import '../chat.dart';
 import '../clay.dart';
 import '../data.dart';
+import '../drive_backup.dart';
 import '../filters.dart';
 import 'camera.dart';
 import '../store.dart';
+import '../thumbs.dart';
 
 const milestones = ['', 'First smile', 'First bath', 'Namakaranam', 'Barasala', 'Ashlesha shanti', 'Annaprasana', 'First tooth', 'First word', 'First steps', 'Aksharabhyasam', 'Birthday', 'Festival'];
 const docTypes = ['', 'Birth certificate', 'Aadhaar', 'Hospital / discharge', 'Vaccination card', 'Prescription', 'Lab report', 'Insurance', 'Bank / savings', 'Jatakam', 'Other'];
 
 /// 0 = photo, 1 = video, 2 = document (PDF etc.)
-/// Small grid thumbnails (360 px) made once per photo, so the grid never decodes 12 MP originals again.
-class Thumbs {
-  static Directory? _dir;
-  static final _have = <String, bool>{};
-  static final _queue = <(String, String)>[];
-  static bool _running = false;
-  static final ready = ValueNotifier<int>(0);
-
-  static File? get(String id, String path) {
-    final d = _dir;
-    if (d == null) {
-      _init();
-      return null;
-    }
-    final f = File('${d.path}/${id}_480.png');
-    final ok = _have[id] ??= f.existsSync();
-    if (ok) return f;
-    if (!_queue.any((q) => q.$1 == id)) {
-      _queue.add((id, path));
-      _run();
-    }
-    return null;
-  }
-
-  static Future<void> _init() async {
-    if (_dir != null) return;
-    final d = Directory('${(await getApplicationSupportDirectory()).path}/thumbs');
-    if (!d.existsSync()) d.createSync(recursive: true);
-    _dir = d;
-    ready.value++;
-  }
-
-  static Future<void> _run() async {
-    if (_running) return;
-    _running = true;
-    while (_queue.isNotEmpty) {
-      final (id, path) = _queue.removeAt(0);
-      try {
-        final bytes = await File(path).readAsBytes();
-        final codec = await ui.instantiateImageCodec(bytes, targetWidth: 480);
-        final frame = await codec.getNextFrame();
-        final png = await frame.image.toByteData(format: ui.ImageByteFormat.png);
-        frame.image.dispose();
-        if (png != null) await File('${_dir!.path}/${id}_480.png').writeAsBytes(png.buffer.asUint8List());
-        _have[id] = png != null;
-      } catch (_) {
-        _have[id] = false; // keep using the original
-      }
-      if (_queue.isEmpty || _queue.length % 6 == 0) ready.value++;
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-    }
-    _running = false;
-  }
-}
-
 final _sizes = <String, int>{};
 
 /// File sizes are cached – reading 100s of file sizes on every redraw made Memories laggy.
@@ -97,9 +42,10 @@ Future<int> saveToGallery(BuildContext context, List<Map<String, dynamic>> items
   } catch (_) {}
   var n = 0;
   for (final m in items) {
-    final p = m['path']?.toString();
-    if (p == null || m['doc'] == true || !File(p).existsSync()) continue;
+    if (m['doc'] == true) continue;
     try {
+      final p = (await DriveBackup.i.fileOf(m))?.path;
+      if (p == null) continue;
       m['video'] == true ? await Gal.putVideo(p, album: 'Little One') : await Gal.putImage(p, album: 'Little One');
       n++;
     } catch (_) {}
@@ -111,7 +57,13 @@ Future<int> saveToGallery(BuildContext context, List<Map<String, dynamic>> items
 }
 
 Future<void> shareMemories(List<Map<String, dynamic>> items) async {
-  final files = [for (final m in items) if (m['path'] != null && File(m['path'].toString()).existsSync()) XFile(m['path'].toString())];
+  final files = <XFile>[];
+  for (final m in items) {
+    try {
+      final f = await DriveBackup.i.fileOf(m);
+      if (f != null) files.add(XFile(f.path));
+    } catch (_) {}
+  }
   if (files.isEmpty) return;
   final cap = items.length == 1 ? (items.first['caption'] ?? '').toString() : '';
   await Share.shareXFiles(files, text: cap.isEmpty ? null : cap);
@@ -200,20 +152,22 @@ class _MemoriesPageState extends State<MemoriesPage> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([Store.i, Chat.i, Thumbs.ready]),
+      listenable: Listenable.merge([Store.i, Chat.i, DriveBackup.i]),
       builder: (context, _) {
         final all = Store.i.list('memories')..sort((a, b) => (b['date'] ?? '').toString().compareTo((a['date'] ?? '').toString()));
         final nPhotos = all.where((m) => memKind(m) == 0).length, nVideos = all.where((m) => memKind(m) == 1).length, nDocs = all.where((m) => memKind(m) == 2).length;
         final items = all.where((m) => memKind(m) == cat).toList();
         final groups = <String, List<Map<String, dynamic>>>{};
         for (final m in items) {
-          groups.putIfAbsent((m['date'] ?? '').toString().substring(0, 7), () => []).add(m);
+          final d = (m['date'] ?? '').toString();
+          groups.putIfAbsent(RegExp(r'^\d{4}-(0[1-9]|1[0-2])').stringMatch(d) ?? '', () => []).add(m);
         }
         final chosen = items.where((m) => sel.contains(m['id'].toString())).toList();
-        var photos = 0, videos = 0, docs = 0, bytes = 0;
+        var photos = 0, videos = 0, docs = 0, bytes = 0, cloud = 0;
         for (final m in all) {
           final p = m['path']?.toString();
-          if (p == null) continue;
+          if (p == null && m['cloud'] != true) continue;
+          if (p == null) cloud++;
           switch (memKind(m)) {
             case 2:
               docs++;
@@ -223,7 +177,7 @@ class _MemoriesPageState extends State<MemoriesPage> {
               photos++;
           }
           try {
-            bytes += fileSize(p);
+            if (p != null) bytes += fileSize(p);
           } catch (_) {}
         }
         if (sel.isNotEmpty) {
@@ -232,11 +186,12 @@ class _MemoriesPageState extends State<MemoriesPage> {
               leading: IconButton(icon: const Icon(Icons.close), onPressed: () => setState(sel.clear)),
               title: Text(chosen.isEmpty ? 'Tap memories to select' : '${chosen.length} selected'),
               actions: [
-                IconButton(tooltip: 'Select all', icon: const Icon(Icons.select_all), onPressed: () => setState(() => sel.addAll(items.where((m) => m['path'] != null).map((m) => m['id'].toString())))),
+                IconButton(tooltip: 'Select all', icon: const Icon(Icons.select_all), onPressed: () => setState(() => sel.addAll(items.where((m) => m['path'] != null || m['cloud'] == true).map((m) => m['id'].toString())))),
                 if (cat != 2) IconButton(tooltip: 'Save to Gallery', icon: const Icon(Icons.download), onPressed: () async {
                   await saveToGallery(context, chosen);
                   if (mounted) setState(sel.clear);
                 }),
+                if (cat != 2 && DriveBackup.i.enabled) IconButton(tooltip: 'Free up space (keep only in Drive)', icon: const Icon(Icons.cloud_done_outlined), onPressed: chosen.isEmpty ? null : () => _freeUp(context, only: chosen.map((m) => m['id'].toString()).toSet())),
                 IconButton(tooltip: 'Share', icon: const Icon(Icons.share), onPressed: () => shareMemories(chosen)),
               ],
             ),
@@ -247,10 +202,12 @@ class _MemoriesPageState extends State<MemoriesPage> {
           appBar: AppBar(title: const Text('Memories · జ్ఞాపకాలు'), actions: [
             PopupMenuButton<String>(
               onSelected: (v) async {
-                if (v == 'all') await saveToGallery(context, items.where((m) => m['path'] != null).toList());
+                if (v == 'all') await saveToGallery(context, items.where((m) => m['path'] != null || m['cloud'] == true).toList());
+                if (v == 'free' && context.mounted) await _freeUp(context);
                 if (v == 'pick') setState(() => sel.add('_'));
               },
               itemBuilder: (_) => const [
+                PopupMenuItem(value: 'free', child: Text('☁️ Free up space')),
                 PopupMenuItem(value: 'pick', child: Text('☑️ Select to save / share')),
                 PopupMenuItem(value: 'all', child: Text('⬇️ Save all to Gallery')),
               ],
@@ -267,16 +224,15 @@ class _MemoriesPageState extends State<MemoriesPage> {
                   _cats(nPhotos, nVideos, nDocs),
                   Padding(padding: const EdgeInsets.all(32), child: Text(cat == 2 ? 'Keep her documents safe here – birth certificate, Aadhaar, hospital papers, vaccination card…\nTap "Add PDF".' : cat == 1 ? 'No videos yet. Tap Add to pick videos.' : 'Her first photos will live here, grouped by month. Tap Add.', textAlign: TextAlign.center)),
                 ])
-              : ListView(padding: const EdgeInsets.fromLTRB(12, 0, 12, 90), children: [
+              : _scroll([
                   if (!Chat.i.paired) _connectBanner(context),
                   _cats(nPhotos, nVideos, nDocs),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
-                    child: Text('📸 $photos photos · 🎬 $videos videos · 📄 $docs docs · 💾 ${_mb(bytes)} on this phone\n${cat == 2 ? 'Tap to open · long-press to select' : 'Tap to watch like reels · long-press to select'}', style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7))),
+                    child: Text('📸 $photos photos · 🎬 $videos videos · 📄 $docs docs · 💾 ${_mb(bytes)} on this phone${cloud > 0 ? ' · ☁️ $cloud only in Drive' : ''}\n${cat == 2 ? 'Tap to open · long-press to select' : 'Tap to watch like reels · long-press to select'}', style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7))),
                   ),
                   if (cat == 2) const SizedBox(height: 8),
-                  if (cat == 2) ...items.map((m) => _docTile(context, m)) else ..._sections(context, groups),
-                ]),
+                ], cat == 2 ? [SliverList.builder(itemCount: items.length, itemBuilder: (c, k) => _docTile(c, items[k]))] : _sections(context, groups)),
         );
       },
     );
@@ -310,24 +266,71 @@ class _MemoriesPageState extends State<MemoriesPage> {
         ]),
       );
 
-  Widget _grid(BuildContext context, Map<String, List<Map<String, dynamic>>> groups) => ListView(padding: const EdgeInsets.fromLTRB(12, 0, 12, 90), children: _sections(context, groups));
+  /// Only the tiles on screen are built, so hundreds of photos open as fast as ten.
+  Widget _scroll(List<Widget> top, List<Widget> slivers) => CustomScrollView(slivers: [
+        SliverPadding(padding: const EdgeInsets.symmetric(horizontal: 12), sliver: SliverList.list(children: top)),
+        for (final s in slivers) SliverPadding(padding: const EdgeInsets.symmetric(horizontal: 12), sliver: s),
+        const SliverToBoxAdapter(child: SizedBox(height: 90)),
+      ]);
+
+  Widget _grid(BuildContext context, Map<String, List<Map<String, dynamic>>> groups) => _scroll(const [], _sections(context, groups));
+
+  static const _months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
   List<Widget> _sections(BuildContext context, Map<String, List<Map<String, dynamic>>> groups) => [
-                  for (final g in groups.entries) ...[
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
-                      child: Text('${const ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][int.parse(g.key.substring(5)) - 1]} ${g.key.substring(0, 4)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-                    ),
-                    GridView.count(
-                      crossAxisCount: 3,
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      mainAxisSpacing: 6,
-                      crossAxisSpacing: 6,
-                      children: g.value.map((m) => _tile(context, m)).toList(),
-                    ),
-                  ],
+        for (final g in groups.entries) ...[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+              child: Text(g.key.isEmpty ? 'No date' : '${_months[int.parse(g.key.substring(5)) - 1]} ${g.key.substring(0, 4)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            ),
+          ),
+          SliverGrid.builder(
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 6, crossAxisSpacing: 6),
+            itemCount: g.value.length,
+            itemBuilder: (c, k) => _tile(c, g.value[k]),
+          ),
+        ],
       ];
+
+  /// Blue tick = safe in Google Drive. Blue cloud = original only in Drive, small picture here.
+  Widget _tick(Map<String, dynamic> m) {
+    final b = DriveBackup.i;
+    if (m['cloud'] == true) return _badge(Icons.cloud_done, const Color(0xFF1A73E8));
+    if (!b.enabled) return const SizedBox.shrink();
+    return b.backedUp.contains(m['id'].toString()) ? _badge(Icons.check_circle, const Color(0xFF1A73E8)) : _badge(Icons.cloud_upload_outlined, Colors.grey);
+  }
+
+  Widget _badge(IconData i, Color c) => Container(padding: const EdgeInsets.all(2), decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle), child: Icon(i, size: 16, color: c));
+
+  Future<void> _freeUp(BuildContext context, {Set<String>? only}) async {
+    final b = DriveBackup.i;
+    void say(String t) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 6)));
+    }
+
+    if (!b.enabled) return say('Connect Google Drive first: Home → Profile → Google Drive');
+    int size(List<Map<String, dynamic>> l) => l.fold(0, (n, m) => n + fileSize(m['path'].toString()));
+    final all = b.freeable(only: only), old = only == null ? b.freeable(keepDays: 30) : <Map<String, dynamic>>[];
+    if (all.isEmpty) return say('Nothing to free yet. Only photos with the blue tick can be removed from the phone.');
+    final days = await showDialog<int>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Free up space'),
+        content: const Text('The app checks every file in Google Drive again, then removes the full-size copy from this phone. The photo stays in Memories and opens from Drive (needs internet).\n\nDo not delete these photos from Google Drive: after this, that is the only full-size copy in the app.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+          if (old.isNotEmpty && old.length < all.length) TextButton(onPressed: () => Navigator.pop(c, 30), child: Text('Older than 30 days (${_mb(size(old))})')),
+          FilledButton(onPressed: () => Navigator.pop(c, 0), child: Text('${only == null ? 'All' : 'Selected'}: ${all.length} (${_mb(size(all))})')),
+        ],
+      ),
+    );
+    if (days == null) return;
+    say('Working… keep the app open');
+    final r = await b.freeUp(keepDays: days, only: only);
+    if (mounted) setState(sel.clear);
+    say(r);
+  }
 
   Widget _connectBanner(BuildContext context) => Padding(
         padding: const EdgeInsets.only(top: 4, bottom: 6),
@@ -378,7 +381,7 @@ class _MemoriesPageState extends State<MemoriesPage> {
     try {
       if (p != null) size = _mb(fileSize(p));
     } catch (_) {}
-    final sub = [if ((m['tag'] ?? '').toString().isNotEmpty) m['tag'], m['date'] ?? '', if (size.isNotEmpty) size, if (m['from'] != null) '👤 ${m['from']}'].join(' · ');
+    final sub = [if ((m['tag'] ?? '').toString().isNotEmpty) m['tag'], m['date'] ?? '', if (size.isNotEmpty) size, if (DriveBackup.i.backedUp.contains(id)) '✓ in Drive', if (m['from'] != null) '👤 ${m['from']}'].join(' · ');
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
@@ -447,7 +450,8 @@ class _MemoriesPageState extends State<MemoriesPage> {
   }
 
   Widget _tile(BuildContext context, Map<String, dynamic> m) {
-    if (m['path'] == null) {
+    final cloud = m['cloud'] == true;
+    if (m['path'] == null && !cloud) {
       return GestureDetector(
         onTap: () => Chat.i.downloadMemory(m['id'].toString()),
         child: ClipRRect(
@@ -465,7 +469,7 @@ class _MemoriesPageState extends State<MemoriesPage> {
         ),
       );
     }
-    final path = m['path'].toString();
+    final path = m['path']?.toString();
     final id = m['id'].toString(), picked = sel.contains(id);
     return GestureDetector(
       onLongPress: () => setState(() => sel..remove('_')..add(id)),
@@ -477,7 +481,7 @@ class _MemoriesPageState extends State<MemoriesPage> {
           });
           return;
         }
-        final list = Store.i.list('memories').where((x) => x['path'] != null && memKind(x) == cat).toList()
+        final list = Store.i.list('memories').where((x) => (x['path'] != null || x['cloud'] == true) && memKind(x) == cat).toList()
           ..sort((a, b) => (b['date'] ?? '').toString().compareTo((a['date'] ?? '').toString()));
         final at = list.indexWhere((x) => x['id'] == m['id']);
         Navigator.push(context, MaterialPageRoute(builder: (_) => ReelsPage(items: list, start: at < 0 ? 0 : at)));
@@ -487,7 +491,8 @@ class _MemoriesPageState extends State<MemoriesPage> {
         child: Stack(fit: StackFit.expand, children: [
           m['video'] == true
               ? Container(color: Colors.black87, child: const Icon(Icons.play_circle_fill, color: Colors.white, size: 40))
-              : Image.file(Thumbs.get(m['id'].toString(), path) ?? File(path), fit: BoxFit.cover, cacheWidth: 480, gaplessPlayback: true, errorBuilder: (_, __, ___) => const Icon(Icons.broken_image)),
+              : ThumbImage(id: id, path: path),
+          Positioned(right: 5, top: 5, child: _tick(m)),
           if (m['from'] != null)
             Positioned(right: 5, bottom: 5, child: Container(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2), decoration: BoxDecoration(color: Colors.black45, borderRadius: BorderRadius.circular(8)), child: Text('👤 ${m['from']}', style: const TextStyle(fontSize: 9, color: Colors.white, fontWeight: FontWeight.w700)))),
           if (m['reacts'] is Map && (m['reacts'] as Map).isNotEmpty)
@@ -552,7 +557,7 @@ class _ReelsPageState extends State<ReelsPage> {
   }
 
   Future<void> _delete(Map<String, dynamic> m) async {
-    final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(title: const Text('Delete this memory?'), actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Keep')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Delete'))]));
+    final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(title: const Text('Delete this memory?'), content: const Text('It disappears from Memories on every family phone. Only want more storage? Use Free up space in the Memories menu instead.'), actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Keep')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Delete'))]));
     if (ok != true) return;
     await Store.i.removeItem('memories', m['id'].toString());
     try {
@@ -583,7 +588,7 @@ class _ReelsPageState extends State<ReelsPage> {
               return GestureDetector(
                 onDoubleTap: () => _react(m, '❤️'),
                 child: Stack(fit: StackFit.expand, children: [
-                  _ReelMedia(m: m, active: i == page),
+                  m['path'] == null ? _CloudMedia(key: ValueKey('c${m['id']}'), m: m, active: i == page) : _ReelMedia(key: ValueKey(m['id']), m: m, active: i == page),
                   // bottom: caption + reactions
                   Positioned(
                     left: 16,
@@ -694,10 +699,73 @@ class _BurstView extends StatelessWidget {
   }
 }
 
+/// A memory whose original is only in Drive: small picture first, then the full one when it has arrived.
+class _CloudMedia extends StatefulWidget {
+  final Map<String, dynamic> m;
+  final bool active;
+  const _CloudMedia({super.key, required this.m, required this.active});
+  @override
+  State<_CloudMedia> createState() => _CloudMediaState();
+}
+
+class _CloudMediaState extends State<_CloudMedia> {
+  File? file;
+  String? err;
+  bool loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) _load();
+  }
+
+  @override
+  void didUpdateWidget(_CloudMedia old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active && file == null) _load();
+  }
+
+  Future<void> _load() async {
+    if (loading) return;
+    loading = true;
+    err = null;
+    try {
+      file = await DriveBackup.i.fileOf(widget.m);
+      if (file == null) err = 'Not found in Google Drive';
+    } catch (e) {
+      err = '$e'.contains('SocketException') ? 'No internet connection' : '$e';
+    }
+    loading = false;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final f = file;
+    if (f != null) return _ReelMedia(m: {...widget.m, 'path': f.path}, active: widget.active);
+    return Stack(fit: StackFit.expand, children: [
+      if (widget.m['video'] != true) ThumbImage(id: widget.m['id'].toString(), fit: BoxFit.contain),
+      Center(
+        child: err == null
+            ? const CircularProgressIndicator(color: Colors.white)
+            : Container(
+                margin: const EdgeInsets.all(32),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(16)),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(err!, maxLines: 4, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+                  TextButton(onPressed: () => setState(() { _load(); }), child: const Text('Try again')),
+                ]),
+              ),
+      ),
+    ]);
+  }
+}
+
 class _ReelMedia extends StatefulWidget {
   final Map<String, dynamic> m;
   final bool active;
-  const _ReelMedia({required this.m, required this.active});
+  const _ReelMedia({super.key, required this.m, required this.active});
   @override
   State<_ReelMedia> createState() => _ReelMediaState();
 }

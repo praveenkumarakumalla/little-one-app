@@ -36,17 +36,25 @@ Future<void> main() async {
     await AndroidAlarmManager.initialize();
   } catch (_) {}
   await Alarm.init();
-  await Voice.i.init();
   try {
     await Chat.i.init();
   } catch (_) {}
-  unawaited(DriveBackup.i.init());
-  LanSync.i.init();
+  runApp(const LittleOneApp());
+  unawaited(_afterStart());
+}
+
+/// Everything the first screen doesn't need runs after it is showing, so the app opens quickly.
+Future<void> _afterStart() async {
+  try {
+    await Voice.i.init();
+  } catch (_) {}
   try {
     await Moments.init();
   } catch (_) {}
   unawaited(Talk.reschedule());
-  runApp(const LittleOneApp());
+  await Future<void>.delayed(const Duration(seconds: 5));
+  LanSync.i.init();
+  unawaited(DriveBackup.i.init());
 }
 
 const pink = Color(0xFFEC86AB); // the app's main colour (lavender)

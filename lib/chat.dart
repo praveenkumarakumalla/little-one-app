@@ -246,7 +246,7 @@ class Chat extends ChangeNotifier with WidgetsBindingObserver {
     final parts = (m['parts'] as num?)?.toInt() ?? 1;
     final list = Store.i.list('memories');
     final i = list.indexWhere((x) => x['id'] == id);
-    if (i >= 0 && list[i]['path'] != null) {
+    if (i >= 0 && (list[i]['path'] != null || list[i]['cloud'] == true)) {
       _ack(id);
       return;
     }
@@ -294,7 +294,7 @@ class Chat extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> downloadMemory(String id) async {
     final m = Store.i.list('memories').where((x) => x['id'] == id).firstOrNull;
-    if (m == null || m['path'] != null || _memDl.contains(id)) return;
+    if (m == null || m['path'] != null || m['cloud'] == true || _memDl.contains(id)) return;
     final parts = (m['parts'] as num?)?.toInt() ?? 1;
     final urls = m['urls'] is Map ? Map<String, dynamic>.from(m['urls'] as Map) : <String, dynamic>{};
     if (parts > 1 ? urls.length < parts : m['url'] == null) return;

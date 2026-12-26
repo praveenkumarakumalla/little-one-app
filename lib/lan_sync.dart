@@ -190,7 +190,7 @@ class LanSync extends ChangeNotifier {
       final idx = await _json(cl, '$base/index');
       mergeRecords(Map<String, dynamic>.from(idx['recs'] as Map));
 
-      final have = Store.i.list('memories').where((m) => m['path'] != null && File(m['path'].toString()).existsSync()).map((m) => m['id'].toString()).toSet();
+      final have = Store.i.list('memories').where((m) => m['cloud'] == true || m['path'] != null && File(m['path'].toString()).existsSync()).map((m) => m['id'].toString()).toSet();
       final gone = ((Store.i.d['memGone'] as List?) ?? []).map((e) => e.toString()).toSet();
       final todo = [
         for (final f in (idx['files'] as List))
@@ -198,7 +198,6 @@ class LanSync extends ChangeNotifier {
       ];
       final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/memories');
       if (!dir.existsSync()) dir.createSync(recursive: true);
-      final list = Store.i.list('memories');
       var n = 0, ok = 0;
       for (final f in todo) {
         n++;
@@ -240,19 +239,19 @@ class LanSync extends ChangeNotifier {
           if (f['reacts'] != null) 'reacts': f['reacts'],
           'remote': true,
         };
+        final list = Store.i.list('memories'); // fresh: it may have changed during the download
         final at = list.indexWhere((x) => x['id'].toString() == id);
         if (at >= 0) {
           list[at] = {...list[at], ...item, 'url': null, 'urls': null};
         } else {
           list.add(item);
         }
+        Store.i.d['memories'] = list;
         ok++;
         if (ok % 10 == 0) {
-          Store.i.d['memories'] = list;
           await Store.i.saveQuiet(); // keep progress if the app is closed half-way
         }
       }
-      Store.i.d['memories'] = list;
       await Store.i.save();
       status = todo.isEmpty ? 'Already up to date ✓' : 'Got $ok of ${todo.length} photos/videos ✓${ok < todo.length ? ' – tap again to fetch the rest' : ''}';
       return null;
