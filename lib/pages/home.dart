@@ -440,8 +440,10 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     showModalBottomSheet(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true, // room for every entry, scrolls on small phones
+      useSafeArea: true,
       builder: (c) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
+        child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
           ListTile(leading: const Text('🌤️', style: TextStyle(fontSize: 26)), title: const Text('Woke up now'), subtitle: Text('last ${t(s.last('sleeps'))}'), onTap: () async {
             Navigator.pop(c);
             HapticFeedback.lightImpact();
@@ -453,7 +455,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
           ListTile(leading: const Text('🎙️', style: TextStyle(fontSize: 26)), title: const Text('Baby voices'), subtitle: Text('${s.list('voices').length} saved'), onTap: () => go(const VoicesPage())),
           ListTile(leading: const Text('🎂', style: TextStyle(fontSize: 26)), title: const Text('Special days'), subtitle: Text('Birthdays & reminders · ${s.list('dates').length} saved'), onTap: () => go(const DatesPage())),
           ListTile(leading: const Text('🔐', style: TextStyle(fontSize: 26)), title: const Text('Private folder'), subtitle: const Text('Locked with your code'), onTap: () { Navigator.pop(c); openVault(context); }),
-        ]),
+        ])),
       ),
     );
   }
