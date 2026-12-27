@@ -10,6 +10,7 @@ import 'store.dart';
 class Moments {
   static final _n = FlutterLocalNotificationsPlugin();
   static final ValueNotifier<String?> route = ValueNotifier(null);
+  static FlutterLocalNotificationsPlugin get plugin => _n;
   static const _base = 700;
   static const _slots = 7 * 7; // 7 days × 7 reminders
 

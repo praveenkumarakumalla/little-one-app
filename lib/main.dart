@@ -8,6 +8,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'call.dart';
 import 'chat.dart';
 import 'chat_bg.dart';
+import 'dates.dart';
 import 'drive_backup.dart';
 import 'lan_sync.dart';
 import 'feed_alarm.dart';
@@ -16,6 +17,7 @@ import 'moments.dart';
 import 'talk.dart';
 import 'updater.dart';
 import 'pages/camera.dart';
+import 'pages/dates_page.dart';
 import 'pages/voices.dart';
 import 'pages/health.dart';
 import 'pages/home.dart';
@@ -51,7 +53,8 @@ Future<void> _afterStart() async {
   try {
     await Moments.init();
   } catch (_) {}
-  unawaited(Talk.reschedule());
+  await Talk.reschedule();
+  unawaited(Dates.init());
   await Future<void>.delayed(const Duration(seconds: 5));
   LanSync.i.init();
   unawaited(DriveBackup.i.init());
@@ -147,7 +150,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       setState(() => tab = 2);
       return;
     }
-    nav.push(MaterialPageRoute(builder: (_) => r == 'voices' ? const VoicesPage() : const CameraPage()));
+    nav.push(MaterialPageRoute(builder: (_) => r == 'voices' ? const VoicesPage() : r == 'dates' ? const DatesPage() : const CameraPage()));
   }
 
   @override

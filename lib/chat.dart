@@ -109,7 +109,7 @@ class Chat extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // ───────────────────────── shared family records (notes, calendar, growth) ─────────────────────────
-  static const syncKeys = ['notes', 'events', 'growth'];
+  static const syncKeys = ['notes', 'events', 'growth', 'dates'];
 
   Set<String> _tombs(String k) => ((Store.i.d['tomb_$k'] as List?) ?? []).map((e) => e.toString()).toSet();
   void _tomb(String k, String id) {

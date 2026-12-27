@@ -52,6 +52,7 @@ class Store extends ChangeNotifier {
     d.putIfAbsent('songFiles', () => <String, dynamic>{});
     d.putIfAbsent('shortlist', () => <dynamic>[]);
     d.putIfAbsent('growth', () => <dynamic>[]);
+    d.putIfAbsent('dates', () => <dynamic>[]);
     d.putIfAbsent('cries', () => <dynamic>[]);
     d.putIfAbsent('voices', () => <dynamic>[]);
     d.putIfAbsent('mala', () => <String, dynamic>{});

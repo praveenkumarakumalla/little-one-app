@@ -5,6 +5,7 @@ import 'package:alarm/alarm.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'dates.dart';
 import 'store.dart';
 import 'voice.dart';
 
@@ -219,6 +220,7 @@ class Talk {
         slots.add(MapEntry(d0.add(const Duration(hours: 20, minutes: 30)), 'ram')); // అమ్మా, నాకు జై శ్రీ రామ్ చెప్పు!
         for (final s in slots) {
           if (!s.key.isAfter(now.add(const Duration(seconds: 30)))) continue;
+          if (Dates.busyAt(s.key)) continue; // a birthday reminder speaks at this moment
           final p = await _path(s.value);
           final file = File(p);
           final audio = Voice.i.hasClip(s.value)

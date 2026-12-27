@@ -20,7 +20,7 @@ import 'vault.dart';
 ///  • Notes, events, growth, vaccines, feeds… → "Little One – <name>/Records/little_one_records.json"
 /// Only files this app creates are visible to it (drive.file scope) – it can't read anything else in the Drive.
 /// Phone-only state: this phone's family-chat setup, pending sends, file paths and Drive ids.
-const _phoneOnly = {'chatCfg', 'memOut', 'memories', 'songFiles', 'driveDone', 'driveRecFile', 'driveIndexed', 'driveOn', 'driveEmail', 'driveLast', 'nameFix1', 'settings', 'driveHash', 'driveSum', 'driveMd5'};
+const _phoneOnly = {'chatCfg', 'memOut', 'memories', 'songFiles', 'driveDone', 'driveRecFile', 'driveIndexed', 'driveOn', 'driveEmail', 'driveLast', 'nameFix1', 'settings', 'driveHash', 'driveSum', 'driveMd5', 'datesOff'};
 
 /// Fingerprint of a file, read piece by piece in the background so the screen never freezes.
 Future<String> _fileMd5(String path) => Isolate.run(() async => (await crypto.md5.bind(File(path).openRead()).first).toString());
@@ -957,8 +957,10 @@ void mergeRecords(Map<String, dynamic> recs) {
       final local = (Store.i.d[k] as List? ?? []).toList();
       final seen = local.map((x) => jsonEncode(x)).toSet();
       final tomb = ((Store.i.d['tomb_$k'] as List?) ?? []).map((t) => t.toString()).toSet();
+      final ids = {for (final x in local) if (x is Map && x['id'] != null) x['id'].toString()};
       for (final x in src) {
         if (x is Map && tomb.contains(x['id']?.toString())) continue; // deleted on a phone: keep it deleted
+        if (x is Map && x['id'] != null && !ids.add(x['id'].toString())) continue; // already here, maybe with other details
         if (seen.add(jsonEncode(x))) local.add(x);
       }
       if (k == 'chat') local.sort((a, b) => ((a as Map)['at'] as num? ?? 0).compareTo((b as Map)['at'] as num? ?? 0));
